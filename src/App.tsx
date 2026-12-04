@@ -503,6 +503,24 @@ export default function App() {
 
       {/* Main Content Area */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6 flex-1 w-full">
+        {cloudSyncState === 'offline' && data.records.length > 0 && (
+          <div className="bg-amber-50 border border-amber-200 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-amber-900">
+            <div className="flex items-start sm:items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5 sm:mt-0" />
+              <span>
+                当前未能连接至实时云端数据库，展示的是本地/离线静态快照数据（可能非最新）。请检查网络连接后点击右侧重试。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={refreshServerData}
+              className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-amber-900 bg-amber-100 hover:bg-amber-200 border border-amber-300 rounded-lg transition-colors cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>重试连接云端</span>
+            </button>
+          </div>
+        )}
         {loading && data.records.length === 0 ? (
           <div className="py-24 flex flex-col items-center justify-center text-center">
             <div className="w-9 h-9 border-3 border-[#8C8C70]/30 border-t-[#8C8C70] rounded-full animate-spin mb-4" />

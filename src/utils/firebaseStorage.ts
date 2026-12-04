@@ -91,7 +91,7 @@ export async function fetchFirestoreViaRest(timeoutMs: number = 10000): Promise<
       firebaseConfig.projectId
     )}/databases/${encodeURIComponent(dbId)}/documents/${SYSTEM_COLLECTION}/${APP_STATE_DOC}?key=${encodeURIComponent(
       firebaseConfig.apiKey
-    )}&_t=${Date.now()}`;
+    )}`;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
