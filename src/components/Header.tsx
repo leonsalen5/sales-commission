@@ -16,6 +16,7 @@ import {
   LogOut,
   KeyRound,
   Clock,
+  RefreshCw,
 } from 'lucide-react';
 
 interface HeaderProps {
@@ -33,6 +34,7 @@ interface HeaderProps {
   hasPassword?: boolean;
   hasViewPassword?: boolean;
   cloudSyncState?: 'synced' | 'syncing' | 'offline';
+  onRefreshData?: () => void;
   batchCount: number;
   recordCount: number;
   lastImportTime?: string;
@@ -53,6 +55,7 @@ export const Header: React.FC<HeaderProps> = ({
   hasPassword = false,
   hasViewPassword = false,
   cloudSyncState = 'synced',
+  onRefreshData,
   batchCount,
   recordCount,
   lastImportTime,
@@ -72,40 +75,47 @@ export const Header: React.FC<HeaderProps> = ({
                   培训学校提成与奖金统计系统
                 </h1>
 
-                {/* Cloud Sync State */}
-                <span
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border ${
+                {/* Cloud Sync State & Quick Refresh */}
+                <button
+                  type="button"
+                  onClick={onRefreshData}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium border transition-colors cursor-pointer ${
                     cloudSyncState === 'synced'
-                      ? 'bg-emerald-50/80 text-emerald-800 border-emerald-200'
+                      ? 'bg-emerald-50/80 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
                       : cloudSyncState === 'syncing'
                       ? 'bg-amber-50/80 text-amber-800 border-amber-200'
-                      : 'bg-rose-50 text-rose-700 border-rose-200'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
                   }`}
                   title={
                     cloudSyncState === 'synced'
-                      ? 'Firebase 云端数据库已实时连接，所有分享者同步查阅'
+                      ? 'Firebase 云端数据库已实时连接，点击立即手动刷新同步'
                       : cloudSyncState === 'syncing'
-                      ? '正在同步数据至云端...'
-                      : '当前处于离线模式'
+                      ? '正在从云端同步最新数据...'
+                      : '当前无法连接实时云端，显示的是离线快照数据，点击重试连接'
                   }
                 >
-                  <Wifi
-                    className={`w-3.5 h-3.5 ${
-                      cloudSyncState === 'synced'
-                        ? 'text-emerald-600 animate-pulse'
-                        : cloudSyncState === 'syncing'
-                        ? 'text-amber-600 animate-spin'
-                        : 'text-rose-500'
-                    }`}
-                  />
+                  {cloudSyncState === 'syncing' ? (
+                    <RefreshCw className="w-3.5 h-3.5 text-amber-600 animate-spin" />
+                  ) : (
+                    <Wifi
+                      className={`w-3.5 h-3.5 ${
+                        cloudSyncState === 'synced'
+                          ? 'text-emerald-600 animate-pulse'
+                          : 'text-rose-500'
+                      }`}
+                    />
+                  )}
                   <span>
                     {cloudSyncState === 'synced'
                       ? '云端实时同步'
                       : cloudSyncState === 'syncing'
                       ? '同步中...'
-                      : '离线存储'}
+                      : '离线快照(点此重试)'}
                   </span>
-                </span>
+                  {cloudSyncState !== 'syncing' && (
+                    <RefreshCw className="w-3 h-3 opacity-60 ml-0.5" />
+                  )}
+                </button>
 
                 {/* Role Status Badge */}
                 {isManagerAuthenticated ? (

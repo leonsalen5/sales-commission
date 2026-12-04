@@ -1,10 +1,18 @@
 import { doc, getDoc, getDocFromServer, runTransaction, onSnapshot } from 'firebase/firestore';
 import { db } from '../firebase';
+import firebaseConfig from '../../firebase-applet-config.json';
 import { SystemData, SalesRecord, SalespersonRole, ImportBatch, SalespersonConfig } from '../types';
 import { getLocalSystemData, saveLocalSystemData, formatTimestampToSeconds, getCurrentTimestampSeconds } from './storage';
 
 const SYSTEM_COLLECTION = 'system';
 const APP_STATE_DOC = 'app_state';
+
+export type DataSourceType = 'cloud' | 'server' | 'static' | 'local';
+let lastResolvedDataSource: DataSourceType = 'cloud';
+
+export function getLastDataSource(): DataSourceType {
+  return lastResolvedDataSource;
+}
 
 function isServerAvailable(): boolean {
   // If running on static hosting (e.g. GitHub Pages: github.io), server /api does not exist.
@@ -47,6 +55,128 @@ async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   });
 }
 
+function decodeFirestoreValue(val: any): any {
+  if (!val || typeof val !== 'object') return val;
+  if ('nullValue' in val) return null;
+  if ('stringValue' in val) return val.stringValue;
+  if ('booleanValue' in val) return Boolean(val.booleanValue);
+  if ('integerValue' in val) return Number(val.integerValue);
+  if ('doubleValue' in val) return Number(val.doubleValue);
+  if ('timestampValue' in val) return val.timestampValue;
+  if ('arrayValue' in val) {
+    const arr = val.arrayValue?.values;
+    return Array.isArray(arr) ? arr.map(decodeFirestoreValue) : [];
+  }
+  if ('mapValue' in val) {
+    const fields = val.mapValue?.fields;
+    if (!fields || typeof fields !== 'object') return {};
+    const obj: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      obj[k] = decodeFirestoreValue(v);
+    }
+    return obj;
+  }
+  return null;
+}
+
+/**
+ * Direct HTTP REST API reader for Firestore.
+ * Uses standard compressed HTTPS GET without WebChannel/LongPolling/IndexedDB overhead,
+ * making it dramatically faster and more reliable on iOS Safari & mobile cellular/VPN networks.
+ */
+export async function fetchFirestoreViaRest(timeoutMs: number = 10000): Promise<SystemData | null> {
+  try {
+    const dbId = firebaseConfig.firestoreDatabaseId || '(default)';
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(dbId)}/documents/${SYSTEM_COLLECTION}/${APP_STATE_DOC}?key=${encodeURIComponent(
+      firebaseConfig.apiKey
+    )}&_t=${Date.now()}`;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: controller.signal,
+      cache: 'no-store',
+    });
+    clearTimeout(timer);
+
+    if (!res.ok) return null;
+    const json = await res.json();
+    if (!json || !json.fields || typeof json.fields !== 'object') return null;
+
+    const decoded = decodeFirestoreValue({ mapValue: { fields: json.fields } }) as SystemData;
+    if (decoded && Array.isArray(decoded.batches) && Array.isArray(decoded.records)) {
+      return decoded;
+    }
+  } catch (err) {
+    // REST read failed or timed out
+  }
+  return null;
+}
+
+/**
+ * Direct Firebase SDK server-forced read (bypasses local SDK cache).
+ */
+async function fetchFirestoreViaSdkServer(timeoutMs: number = 10000): Promise<SystemData | null> {
+  try {
+    const docRef = doc(db, SYSTEM_COLLECTION, APP_STATE_DOC);
+    const snap = await withTimeout(getDocFromServer(docRef), timeoutMs);
+    if (snap && snap.exists()) {
+      const cloudData = snap.data() as SystemData;
+      if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
+        return cloudData;
+      }
+    }
+  } catch (err) {
+    // Fallback to normal getDoc if getDocFromServer fails
+    try {
+      const docRef = doc(db, SYSTEM_COLLECTION, APP_STATE_DOC);
+      const snap = await withTimeout(getDoc(docRef), 4000);
+      if (snap && snap.exists()) {
+        const cloudData = snap.data() as SystemData;
+        if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
+          return cloudData;
+        }
+      }
+    } catch {
+      // ignore
+    }
+  }
+  return null;
+}
+
+/**
+ * Fetch live cloud data by racing REST API and Firebase SDK server read.
+ * Resolves immediately as soon as either returns valid cloud data!
+ */
+async function fetchLiveCloudData(timeoutMs: number = 10000): Promise<SystemData | null> {
+  const restPromise = fetchFirestoreViaRest(timeoutMs);
+  const sdkPromise = fetchFirestoreViaSdkServer(timeoutMs);
+
+  return new Promise<SystemData | null>((resolve) => {
+    let settledCount = 0;
+    let resolved = false;
+
+    const handleResult = (res: SystemData | null) => {
+      settledCount++;
+      if (!resolved && res && Array.isArray(res.batches) && Array.isArray(res.records)) {
+        resolved = true;
+        resolve(res);
+        return;
+      }
+      if (!resolved && settledCount >= 2) {
+        resolved = true;
+        resolve(null);
+      }
+    };
+
+    restPromise.then(handleResult).catch(() => handleResult(null));
+    sdkPromise.then(handleResult).catch(() => handleResult(null));
+  });
+}
+
 /**
  * Fetch static pre-bundled data.json asset from current deployment origin (e.g. GitHub Pages)
  */
@@ -56,12 +186,12 @@ async function fetchStaticSnapshot(): Promise<SystemData | null> {
     const baseUrl = (import.meta as any).env?.BASE_URL || '/';
     const cleanBase = baseUrl.endsWith('/') ? baseUrl : `${baseUrl}/`;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 3000);
+    const timer = setTimeout(() => controller.abort(), 3500);
     const res = await fetch(`${cleanBase}data.json?_t=${Date.now()}`, {
       signal: controller.signal,
-      cache: 'no-cache',
+      cache: 'no-store',
       headers: {
-        'Cache-Control': 'no-cache',
+        'Cache-Control': 'no-cache, no-store',
         Pragma: 'no-cache',
       },
     });
@@ -78,91 +208,90 @@ async function fetchStaticSnapshot(): Promise<SystemData | null> {
   return null;
 }
 
+function pickNewerData(a: SystemData, b: SystemData): SystemData {
+  const tsA = a.lastImportTimestamp || 0;
+  const tsB = b.lastImportTimestamp || 0;
+  if (tsB !== tsA) return tsB > tsA ? b : a;
+  const upA = new Date(a.updatedAt || 0).getTime();
+  const upB = new Date(b.updatedAt || 0).getTime();
+  if (upB !== upA) return upB > upA ? b : a;
+  return (b.records?.length || 0) > (a.records?.length || 0) ? b : a;
+}
+
 /**
  * Fetch authoritative SystemData:
- * 1. If backend exists, fetch from /api/data with 2s timeout.
- * 2. Read directly from Firestore with strict 3.5s timeout (supports mobile Safari & GitHub Pages).
- * 3. Fallback to static snapshot (data.json) if on static hosting and Firestore is unreachable.
- * 4. Fallback to local storage.
- * Automatically selects the latest authoritative version across sources.
+ * 1. If backend exists, fetch /api/data (with 2.5s timeout).
+ * 2. In parallel, read live Firestore via fast REST API + SDK getDocFromServer (up to 10s on static hosts, 3.5s cap if server already answered).
+ * 3. Always select whichever live source has the newest timestamp/updatedAt.
+ * 4. ONLY if both server & live cloud reads fail completely, fall back to static snapshot (data.json) or local memory.
  */
 export async function fetchAuthoritativeData(): Promise<SystemData | null> {
-  let serverData: SystemData | null = null;
-  let firestoreData: SystemData | null = null;
-  let staticData: SystemData | null = null;
+  const serverAvailable = isServerAvailable();
 
-  // 1. Try server endpoint if server might exist
-  if (isServerAvailable()) {
-    try {
-      const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 2000);
-      const res = await fetch(`/api/data?_t=${Date.now()}`, {
-        signal: controller.signal,
-        cache: 'no-store',
-        headers: {
-          'Cache-Control': 'no-cache, no-store, must-revalidate',
-          'Pragma': 'no-cache',
-        },
-      });
-      clearTimeout(timeoutId);
-      if (res.ok) {
-        const json = (await res.json()) as SystemData;
-        if (json && Array.isArray(json.batches) && Array.isArray(json.records)) {
-          serverData = json;
+  const serverPromise: Promise<SystemData | null> = serverAvailable
+    ? (async () => {
+        try {
+          const controller = new AbortController();
+          const timeoutId = setTimeout(() => controller.abort(), 2500);
+          const res = await fetch(`/api/data?_t=${Date.now()}`, {
+            signal: controller.signal,
+            cache: 'no-store',
+            headers: {
+              'Cache-Control': 'no-cache, no-store, must-revalidate',
+              'Pragma': 'no-cache',
+            },
+          });
+          clearTimeout(timeoutId);
+          if (res.ok) {
+            const json = (await res.json()) as SystemData;
+            if (json && Array.isArray(json.batches) && Array.isArray(json.records)) {
+              return json;
+            }
+          }
+        } catch {
+          // Server not reachable
         }
-      }
-    } catch (err) {
-      // Server not reachable
-    }
-  }
+        return null;
+      })()
+    : Promise.resolve(null);
 
-  // 2. Direct Firestore read with strict timeout (guaranteed NEVER to hang on iOS Safari)
-  try {
-    const docRef = doc(db, SYSTEM_COLLECTION, APP_STATE_DOC);
-    const snap = await withTimeout(getDoc(docRef), 3500);
-    if (snap && snap.exists()) {
-      const cloudData = snap.data() as SystemData;
-      if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
-        firestoreData = cloudData;
-      }
-    }
-  } catch (err) {
-    // Firestore timed out or network blocked on mobile
-  }
+  const cloudPromise = fetchLiveCloudData(10000);
 
-  // 3. If Firestore and server both yielded nothing or empty records, fetch static snapshot
-  if ((!firestoreData || firestoreData.records.length === 0) && (!serverData || serverData.records.length === 0)) {
-    staticData = await fetchStaticSnapshot();
-  }
+  const serverData = await serverPromise;
+  // If server already responded cleanly, give cloud REST up to 3s to confirm/override stale server instances (e.g., ais-pre)
+  const cloudData = serverData
+    ? await withTimeout(cloudPromise, 3000).catch(() => null)
+    : await cloudPromise;
 
-  // Evaluate candidate states to select the freshest authoritative state
-  const candidates: SystemData[] = [firestoreData, serverData, staticData].filter(
-    (c): c is SystemData => Boolean(c && Array.isArray(c.records) && c.records.length > 0)
-  );
-
-  if (candidates.length > 0) {
-    // Sort by latest lastImportTimestamp, then updatedAt, then record count
-    candidates.sort((a, b) => {
-      const tsA = a.lastImportTimestamp || 0;
-      const tsB = b.lastImportTimestamp || 0;
-      if (tsB !== tsA) return tsB - tsA;
-      const upA = new Date(a.updatedAt || 0).getTime();
-      const upB = new Date(b.updatedAt || 0).getTime();
-      if (upB !== upA) return upB - upA;
-      return (b.records?.length || 0) - (a.records?.length || 0);
-    });
-
-    const chosen = candidates[0];
+  if (cloudData && serverData) {
+    const chosen = pickNewerData(cloudData, serverData);
+    lastResolvedDataSource = chosen === cloudData ? 'cloud' : 'server';
     saveLocalSystemData(chosen);
     return chosen;
   }
 
-  // If candidate with records not found, return firestoreData/serverData even if empty, or local
-  const bestFallback = firestoreData || serverData || staticData || getLocalSystemData();
-  if (bestFallback) {
-    saveLocalSystemData(bestFallback);
+  if (cloudData) {
+    lastResolvedDataSource = 'cloud';
+    saveLocalSystemData(cloudData);
+    return cloudData;
   }
-  return bestFallback;
+
+  if (serverData) {
+    lastResolvedDataSource = 'server';
+    saveLocalSystemData(serverData);
+    return serverData;
+  }
+
+  // Only reach here if BOTH live cloud & server failed/unreachable
+  const staticData = await fetchStaticSnapshot();
+  if (staticData) {
+    lastResolvedDataSource = 'static';
+    saveLocalSystemData(staticData);
+    return staticData;
+  }
+
+  lastResolvedDataSource = 'local';
+  return getLocalSystemData();
 }
 
 /**
@@ -384,6 +513,18 @@ export function subscribeToCloudSystemData(
   let isUnsubscribed = false;
   let sseSource: EventSource | null = null;
   let unsubscribeFirestore: (() => void) | null = null;
+  let pollInterval: ReturnType<typeof setInterval> | null = null;
+  let lastSeenVersion = '';
+
+  const emitIfChanged = (incoming: SystemData, source: DataSourceType) => {
+    if (isUnsubscribed) return;
+    const versionKey = `${incoming.lastImportTimestamp || 0}|${incoming.updatedAt || ''}|${incoming.records?.length || 0}|${incoming.viewPasswordHash || ''}`;
+    if (versionKey === lastSeenVersion) return;
+    lastSeenVersion = versionKey;
+    lastResolvedDataSource = source;
+    saveLocalSystemData(incoming);
+    onUpdate(incoming);
+  };
 
   // 1. Direct Firestore realtime listener (Reliable across all hosts: GitHub Pages, Cloud Run, Local)
   try {
@@ -395,20 +536,31 @@ export function subscribeToCloudSystemData(
         if (snapshot.exists()) {
           const cloudData = snapshot.data() as SystemData;
           if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
-            saveLocalSystemData(cloudData);
-            onUpdate(cloudData);
+            emitIfChanged(cloudData, 'cloud');
           }
         }
       },
       (err) => {
         console.warn('Firestore onSnapshot notice:', err);
+        if (_onError) _onError(err);
       }
     );
   } catch (err) {
     console.warn('Could not register Firestore listener:', err);
   }
 
-  // 2. Server-Sent Events (SSE) listener if backend is running
+  // 2. Lightweight REST polling fallback (every 20s when visible) for mobile Safari where WebChannel may stall
+  if (typeof window !== 'undefined') {
+    pollInterval = setInterval(async () => {
+      if (isUnsubscribed || (typeof document !== 'undefined' && document.visibilityState !== 'visible')) return;
+      const restData = await fetchFirestoreViaRest(8000);
+      if (restData && !isUnsubscribed) {
+        emitIfChanged(restData, 'cloud');
+      }
+    }, 20000);
+  }
+
+  // 3. Server-Sent Events (SSE) listener if backend is running
   if (isServerAvailable() && typeof window !== 'undefined' && typeof EventSource !== 'undefined') {
     try {
       sseSource = new EventSource('/api/events');
@@ -416,7 +568,7 @@ export function subscribeToCloudSystemData(
         if (isUnsubscribed) return;
         const fresh = await fetchAuthoritativeData();
         if (fresh && !isUnsubscribed) {
-          onUpdate(fresh);
+          emitIfChanged(fresh, lastResolvedDataSource);
         }
       });
       sseSource.onerror = () => {
@@ -430,6 +582,7 @@ export function subscribeToCloudSystemData(
   return () => {
     isUnsubscribed = true;
     if (unsubscribeFirestore) unsubscribeFirestore();
+    if (pollInterval) clearInterval(pollInterval);
     if (sseSource) sseSource.close();
   };
 }

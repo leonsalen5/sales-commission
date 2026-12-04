@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { SystemData, SalespersonRole, SalesRecord } from './types';
 import {
   generateSalespersonSummaries,
@@ -29,7 +29,7 @@ import {
 } from './services/api';
 import {
   subscribeToCloudSystemData,
-  fetchAuthoritativeData,
+  getLastDataSource,
 } from './utils/firebaseStorage';
 import { testConnection } from './firebase';
 import { getTodayDateString } from './utils/crypto';
@@ -92,33 +92,64 @@ export default function App() {
     setIsVerifyPasswordModalOpen(true);
   };
 
-  // Authoritative server data loader (Never uses stale localStorage!)
-  const refreshServerData = async () => {
+  const hasManualMonthSelectionRef = useRef<boolean>(false);
+
+  const handleUserSelectMonths = useCallback((months: string[]) => {
+    hasManualMonthSelectionRef.current = true;
+    setSelectedMonths(months);
+  }, []);
+
+  const applyIncomingData = useCallback((incoming: SystemData, isLive: boolean) => {
+    if (!incoming || !Array.isArray(incoming.records)) return;
+
+    setData((prev) => {
+      const prevTs = prev.lastImportTimestamp || 0;
+      const nextTs = incoming.lastImportTimestamp || 0;
+      const prevUp = new Date(prev.updatedAt || 0).getTime();
+      const nextUp = new Date(incoming.updatedAt || 0).getTime();
+
+      // Never replace newer in-memory cloud data with an older fallback snapshot
+      if (
+        prev.records.length > 0 &&
+        !isLive &&
+        (prevTs > nextTs || (prevTs === nextTs && prevUp > nextUp))
+      ) {
+        return prev;
+      }
+      return incoming;
+    });
+
+    setCloudSyncState(isLive ? 'synced' : 'offline');
+    setLoading(false);
+
+    const monthsSet = new Set<string>();
+    incoming.records.forEach((r) => r.month && monthsSet.add(r.month));
+    incoming.batches.forEach((b) => b.month && monthsSet.add(b.month));
+    const monthArray = Array.from(monthsSet).sort().reverse();
+    if (monthArray.length > 0) {
+      setSelectedMonths((prev) => {
+        if (!hasManualMonthSelectionRef.current || prev.length === 0) {
+          return [monthArray[0]];
+        }
+        return prev;
+      });
+    }
+  }, []);
+
+  // Authoritative server/cloud data loader (Never uses stale localStorage!)
+  const refreshServerData = useCallback(async () => {
     try {
       setCloudSyncState('syncing');
       const serverData = await apiFetchData();
-      if (serverData && Array.isArray(serverData.records)) {
-        setData(serverData);
-        setCloudSyncState('synced');
-        setLoading(false);
-
-        setSelectedMonths((prev) => {
-          if (prev.length === 0) {
-            const monthsSet = new Set<string>();
-            serverData.records.forEach((r) => r.month && monthsSet.add(r.month));
-            serverData.batches.forEach((b) => b.month && monthsSet.add(b.month));
-            const monthArray = Array.from(monthsSet).sort().reverse();
-            return monthArray.length > 0 ? [monthArray[0]] : [];
-          }
-          return prev;
-        });
-      }
+      const source = getLastDataSource();
+      const isLive = source === 'cloud' || source === 'server';
+      applyIncomingData(serverData, isLive);
     } catch (err) {
       console.warn('Failed to fetch authoritative server data:', err);
       setCloudSyncState('offline');
       setLoading(false);
     }
-  };
+  }, [applyIncomingData]);
 
   // Trigger authoritative cloud refresh immediately when unlocked / authenticated
   useEffect(() => {
@@ -128,13 +159,13 @@ export default function App() {
       }
       refreshServerData();
     }
-  }, [isViewAuthenticated, isManagerAuthenticated]);
+  }, [isViewAuthenticated, isManagerAuthenticated, refreshServerData]);
 
   // Real-time Cloud Synchronization & Event listeners for tab switching
   useEffect(() => {
     testConnection();
 
-    // 1. Immediately load fresh authoritative data from server
+    // 1. Immediately load fresh authoritative data from server/cloud
     refreshServerData();
 
     // 2. Tab switch listeners (switching between Google Chrome and Safari or returning to window)
@@ -149,14 +180,12 @@ export default function App() {
     window.addEventListener('focus', handleWindowFocus);
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // 3. Real-time broadcast listener (Server-Sent Events + Firestore)
+    // 3. Real-time broadcast listener (Server-Sent Events + Firestore + Mobile REST Poll)
     const unsubscribe = subscribeToCloudSystemData(
       (freshData) => {
-        if (freshData && Array.isArray(freshData.records)) {
-          setData(freshData);
-          setCloudSyncState('synced');
-          setLoading(false);
-        }
+        const source = getLastDataSource();
+        const isLive = source === 'cloud' || source === 'server';
+        applyIncomingData(freshData, isLive);
       },
       undefined,
       (err) => {
@@ -169,7 +198,7 @@ export default function App() {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       unsubscribe();
     };
-  }, []);
+  }, [refreshServerData, applyIncomingData]);
 
   // Available unique months list (e.g. ['2026-07', '2026-06'])
   const availableMonths = useMemo(() => {
@@ -415,19 +444,10 @@ export default function App() {
   }, []);
 
   const handleDataLoaded = useCallback((freshData: SystemData) => {
-    if (freshData && Array.isArray(freshData.records) && freshData.records.length > 0) {
-      setData(freshData);
-      setLoading(false);
-      setCloudSyncState('synced');
-      const monthsSet = new Set<string>();
-      freshData.records.forEach((r) => r.month && monthsSet.add(r.month));
-      freshData.batches.forEach((b) => b.month && monthsSet.add(b.month));
-      const monthArray = Array.from(monthsSet).sort().reverse();
-      if (monthArray.length > 0) {
-        setSelectedMonths((prev) => (prev.length === 0 ? [monthArray[0]] : prev));
-      }
-    }
-  }, []);
+    const source = getLastDataSource();
+    const isLive = source === 'cloud' || source === 'server';
+    applyIncomingData(freshData, isLive);
+  }, [applyIncomingData]);
 
   // View Access Gatekeeper: If device is not yet authenticated for browsing or management
   if (!isViewAuthenticated && !isManagerAuthenticated) {
@@ -465,6 +485,7 @@ export default function App() {
         hasPassword={!!data.passwordHash}
         hasViewPassword={!!data.viewPasswordHash}
         cloudSyncState={cloudSyncState}
+        onRefreshData={refreshServerData}
         batchCount={data.batches.length}
         recordCount={filteredRecords.length}
         lastImportTime={data.lastImportTime}
@@ -474,7 +495,7 @@ export default function App() {
       <MonthFilter
         availableMonths={availableMonths}
         selectedMonths={selectedMonths}
-        onSelectMonths={setSelectedMonths}
+        onSelectMonths={handleUserSelectMonths}
         recordCount={filteredRecords.length}
         totalPerformance={totalPerformance}
         onShowRuleModal={() => setIsRuleModalOpen(true)}
@@ -560,7 +581,7 @@ export default function App() {
               configs={data.configs}
               availableMonths={availableMonths}
               selectedMonths={selectedMonths}
-              onSelectMonths={setSelectedMonths}
+              onSelectMonths={handleUserSelectMonths}
             />
           </>
         )}

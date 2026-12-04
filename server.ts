@@ -4,7 +4,7 @@ import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
 import * as XLSX from 'xlsx';
 import { initializeApp, getApps, getApp } from 'firebase/app';
-import { initializeFirestore, doc, getDoc, setDoc } from 'firebase/firestore';
+import { getFirestore, doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
 import { SystemData, ImportBatch, SalesRecord, SalespersonConfig } from './src/types';
 
 const app = express();
@@ -16,18 +16,16 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 const DATA_DIR = path.join(process.cwd(), 'data');
 const DB_FILE = path.join(DATA_DIR, 'db.json');
 
-// Initialize Firestore on Node.js server side
+// Initialize Firestore on Node.js server side (using getFirestore for Node compatibility)
 let serverDb: any = null;
 const firebaseConfigPath = path.join(process.cwd(), 'firebase-applet-config.json');
 if (fs.existsSync(firebaseConfigPath)) {
   try {
     const config = JSON.parse(fs.readFileSync(firebaseConfigPath, 'utf-8'));
     const serverApp = getApps().length > 0 ? getApp() : initializeApp(config, 'backend_server_app');
-    serverDb = initializeFirestore(
-      serverApp,
-      { experimentalAutoDetectLongPolling: true },
-      config.firestoreDatabaseId || undefined
-    );
+    serverDb = config.firestoreDatabaseId
+      ? getFirestore(serverApp, config.firestoreDatabaseId)
+      : getFirestore(serverApp);
     console.log('Server-side Firestore initialized successfully.');
   } catch (err) {
     console.warn('Failed to initialize server-side Firestore:', err);
@@ -136,8 +134,49 @@ function broadcastDataChange(data: SystemData) {
 
 // Master in-memory state initialized from disk
 let cachedMasterData: SystemData = getLocalDiskData();
+let lastFirestoreReconcileAt = 0;
 
-// On startup, perform one-time background reconciliation between disk and cloud Firestore
+function isCloudNewerThanCache(cloudData: SystemData, current: SystemData): boolean {
+  const cloudTs = cloudData.lastImportTimestamp || (cloudData.lastImportTime ? Math.floor(new Date(cloudData.lastImportTime).getTime() / 1000) : 0);
+  const diskTs = current.lastImportTimestamp || (current.lastImportTime ? Math.floor(new Date(current.lastImportTime).getTime() / 1000) : 0);
+  if (cloudTs !== diskTs) return cloudTs > diskTs;
+  const cloudUpdated = new Date(cloudData.updatedAt || 0).getTime();
+  const diskUpdated = new Date(current.updatedAt || 0).getTime();
+  if (cloudUpdated !== diskUpdated) return cloudUpdated > diskUpdated;
+  return (cloudData.records?.length || 0) > (current.records?.length || 0);
+}
+
+// Reconcile memory/disk with live Firestore (throttled on reads, forced before mutations)
+async function reconcileWithFirestore(force: boolean = false): Promise<void> {
+  if (!serverDb) return;
+  const now = Date.now();
+  if (!force && now - lastFirestoreReconcileAt < 4000) {
+    return;
+  }
+  lastFirestoreReconcileAt = now;
+  try {
+    const docRef = doc(serverDb, 'system', 'app_state');
+    const snap = await Promise.race([
+      getDoc(docRef),
+      new Promise<any>((_, reject) => setTimeout(() => reject(new Error('timeout')), 3500)),
+    ]);
+    if (snap && snap.exists && snap.exists()) {
+      const cloudData = snap.data() as SystemData;
+      if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
+        if (isCloudNewerThanCache(cloudData, cachedMasterData)) {
+          console.log(`[Persistence] Synced newer state from Firestore (batches: ${cloudData.batches.length}, records: ${cloudData.records.length})`);
+          cachedMasterData = cloudData;
+          saveLocalDiskData(cloudData);
+          broadcastDataChange(cloudData);
+        }
+      }
+    }
+  } catch (err) {
+    // Ignore transient timeout, serve cachedMasterData
+  }
+}
+
+// On startup, reconcile with Firestore and subscribe to live updates
 async function initServerPersistence() {
   if (!serverDb) return;
   try {
@@ -150,36 +189,53 @@ async function initServerPersistence() {
     if (snap && snap.exists && snap.exists()) {
       const cloudData = snap.data() as SystemData;
       if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
-        const cloudTs = cloudData.lastImportTimestamp || (cloudData.lastImportTime ? Math.floor(new Date(cloudData.lastImportTime).getTime() / 1000) : 0);
-        const diskTs = cachedMasterData.lastImportTimestamp || (cachedMasterData.lastImportTime ? Math.floor(new Date(cachedMasterData.lastImportTime).getTime() / 1000) : 0);
-        const cloudUpdated = new Date(cloudData.updatedAt || 0).getTime();
-        const diskUpdated = new Date(cachedMasterData.updatedAt || 0).getTime();
-
-        if (cloudTs > diskTs || (cloudTs === diskTs && cloudUpdated > diskUpdated)) {
+        if (isCloudNewerThanCache(cloudData, cachedMasterData)) {
           console.log(`[Persistence] Loaded newer state from Firestore (batches: ${cloudData.batches.length}, records: ${cloudData.records.length})`);
           cachedMasterData = cloudData;
           saveLocalDiskData(cloudData);
-        } else if (cachedMasterData.batches.length > 0) {
+        } else if (cachedMasterData.batches.length > 0 && isCloudNewerThanCache(cachedMasterData, cloudData)) {
           console.log(`[Persistence] Disk state is newer, mirroring to Firestore`);
-          saveSystemDataAsync(cachedMasterData).catch(() => {});
+          triggerFirestoreBackgroundSave(cachedMasterData).catch(() => {});
         }
       }
     } else if (cachedMasterData.batches.length > 0) {
-      saveSystemDataAsync(cachedMasterData).catch(() => {});
+      triggerFirestoreBackgroundSave(cachedMasterData).catch(() => {});
     }
+
+    // Keep server state automatically in sync with external Firestore changes (e.g., from another container or GitHub Pages)
+    onSnapshot(
+      docRef,
+      (liveSnap: any) => {
+        if (liveSnap && liveSnap.exists && liveSnap.exists()) {
+          const cloudData = liveSnap.data() as SystemData;
+          if (cloudData && Array.isArray(cloudData.batches) && Array.isArray(cloudData.records)) {
+            if (isCloudNewerThanCache(cloudData, cachedMasterData)) {
+              cachedMasterData = cloudData;
+              saveLocalDiskData(cloudData);
+              broadcastDataChange(cloudData);
+            }
+          }
+        }
+      },
+      (err: any) => {
+        console.warn('[Persistence] Server Firestore onSnapshot notice:', err?.message || err);
+      }
+    );
   } catch (err) {
     console.warn('[Persistence] Firestore boot sync notice:', err);
   }
 }
 initServerPersistence();
 
-// Authoritative data fetcher: Returns in-memory state instantly with 0ms latency
-async function getSystemDataAsync(): Promise<SystemData> {
+// Authoritative data fetcher: checks Firestore if stale, returns latest state
+async function getSystemDataAsync(forceCloudCheck: boolean = false): Promise<SystemData> {
+  await reconcileWithFirestore(forceCloudCheck);
   return cachedMasterData;
 }
 
 let isFirestoreSaving = false;
 let pendingFirestoreData: SystemData | null = null;
+let currentSavePromise: Promise<void> | null = null;
 
 function sanitizeForFirestore(val: any): any {
   if (val === undefined) return null;
@@ -196,39 +252,46 @@ function sanitizeForFirestore(val: any): any {
   return clean;
 }
 
-async function triggerFirestoreBackgroundSave(data: SystemData) {
+async function triggerFirestoreBackgroundSave(data: SystemData): Promise<void> {
   if (!serverDb) return;
   pendingFirestoreData = data;
-  if (isFirestoreSaving) return;
+  if (isFirestoreSaving && currentSavePromise) {
+    return currentSavePromise;
+  }
 
   isFirestoreSaving = true;
-  while (pendingFirestoreData) {
-    const currentData = pendingFirestoreData;
-    pendingFirestoreData = null;
-    try {
-      const docRef = doc(serverDb, 'system', 'app_state');
-      const sanitizedData: SystemData = sanitizeForFirestore({
-        batches: currentData.batches || [],
-        records: currentData.records || [],
-        configs: currentData.configs || {},
-        passwordHash: currentData.passwordHash || '',
-        viewPasswordHash: currentData.viewPasswordHash || '',
-        viewPasswordEnabled: currentData.viewPasswordEnabled !== undefined ? currentData.viewPasswordEnabled : true,
-        updatedAt: currentData.updatedAt || new Date().toISOString(),
-        lastImportTime: currentData.lastImportTime || '',
-        lastImportTimestamp: currentData.lastImportTimestamp || 0,
-      });
+  currentSavePromise = (async () => {
+    while (pendingFirestoreData) {
+      const currentData = pendingFirestoreData;
+      pendingFirestoreData = null;
+      try {
+        const docRef = doc(serverDb, 'system', 'app_state');
+        const sanitizedData: SystemData = sanitizeForFirestore({
+          batches: currentData.batches || [],
+          records: currentData.records || [],
+          configs: currentData.configs || {},
+          passwordHash: currentData.passwordHash || '',
+          viewPasswordHash: currentData.viewPasswordHash || '',
+          viewPasswordEnabled: currentData.viewPasswordEnabled !== undefined ? currentData.viewPasswordEnabled : true,
+          updatedAt: currentData.updatedAt || new Date().toISOString(),
+          lastImportTime: currentData.lastImportTime || '',
+          lastImportTimestamp: currentData.lastImportTimestamp || 0,
+        });
 
-      await setDoc(docRef, sanitizedData);
-      console.log(`[Firestore Background] Synced successfully (${sanitizedData.records.length} records, ${sanitizedData.batches.length} batches).`);
-    } catch (err) {
-      console.error('[Firestore Background] Write failed:', err);
+        await setDoc(docRef, sanitizedData);
+        console.log(`[Firestore Sync] Synced successfully (${sanitizedData.records.length} records, ${sanitizedData.batches.length} batches).`);
+      } catch (err) {
+        console.error('[Firestore Sync] Write failed:', err);
+      }
     }
-  }
-  isFirestoreSaving = false;
+    isFirestoreSaving = false;
+    currentSavePromise = null;
+  })();
+
+  return currentSavePromise;
 }
 
-// Authoritative state updater (Immediate RAM cache + local disk + instant SSE broadcast + background Firestore sync)
+// Authoritative state updater (RAM cache + disk + SSE broadcast + awaited Firestore sync up to 3.5s)
 async function saveSystemDataAsync(data: SystemData) {
   if (!data.lastImportTime && data.batches && data.batches.length > 0) {
     const sortedBatches = [...data.batches].sort((a, b) => new Date(b.uploadedAt).getTime() - new Date(a.uploadedAt).getTime());
@@ -241,11 +304,16 @@ async function saveSystemDataAsync(data: SystemData) {
   saveLocalDiskData(data);
   broadcastDataChange(data);
 
-  // Non-blocking background Firestore synchronization
+  // Wait up to 3.5s for Firestore write to complete before responding to client so mobile sees it immediately
   if (serverDb) {
-    triggerFirestoreBackgroundSave(data).catch((err) => {
-      console.error('Background Firestore trigger error:', err);
-    });
+    try {
+      await Promise.race([
+        triggerFirestoreBackgroundSave(data),
+        new Promise((resolve) => setTimeout(resolve, 3500)),
+      ]);
+    } catch (err) {
+      console.error('Firestore save error:', err);
+    }
   }
 }
 
@@ -358,7 +426,7 @@ app.post('/api/import', async (req, res) => {
       return res.status(400).json({ error: '没有包含有效的销售记录' });
     }
 
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
     const batchId = `batch_${Date.now()}`;
     const now = getNowPrecise();
     
@@ -453,7 +521,7 @@ app.delete('/api/batches/:batchId', async (req, res) => {
   try {
     if (!checkNotViewRole(req, res)) return;
     const { batchId } = req.params;
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
 
     data.batches = data.batches.filter((b) => b.id !== batchId);
     data.records = data.records.filter((r) => r.batchId !== batchId);
@@ -472,7 +540,7 @@ app.put('/api/records/:recordId', async (req, res) => {
     if (!checkNotViewRole(req, res)) return;
     const { recordId } = req.params;
     const updatedFields = req.body;
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
 
     const idx = data.records.findIndex((r) => r.id === recordId);
     if (idx !== -1) {
@@ -508,7 +576,7 @@ app.delete('/api/records/:recordId', async (req, res) => {
   try {
     if (!checkNotViewRole(req, res)) return;
     const { recordId } = req.params;
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
 
     const initialLength = data.records.length;
     data.records = data.records.filter((r) => r.id !== recordId);
@@ -534,7 +602,7 @@ app.put('/api/salesperson-config', async (req, res) => {
       return res.status(400).json({ error: '销售人姓名不能为空' });
     }
 
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
     if (!data.configs[salesperson]) {
       data.configs[salesperson] = {
         salesperson,
@@ -576,7 +644,7 @@ app.put('/api/auth/password', async (req, res) => {
     if (!passwordHash) {
       return res.status(400).json({ error: '密码哈希不能为空' });
     }
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
     data.passwordHash = passwordHash;
     data.updatedAt = new Date().toISOString();
     await saveSystemDataAsync(data);
@@ -594,7 +662,7 @@ app.put('/api/auth/view-password', async (req, res) => {
     if (!viewPasswordHash) {
       return res.status(400).json({ error: '浏览密码哈希不能为空' });
     }
-    const data = await getSystemDataAsync();
+    const data = await getSystemDataAsync(true);
     data.viewPasswordHash = viewPasswordHash;
     data.viewPasswordEnabled = enabled !== undefined ? enabled : true;
     data.updatedAt = new Date().toISOString();
@@ -609,7 +677,7 @@ app.put('/api/auth/view-password', async (req, res) => {
 app.post('/api/reset', async (req, res) => {
   try {
     if (!checkNotViewRole(req, res)) return;
-    const current = await getSystemDataAsync();
+    const current = await getSystemDataAsync(true);
     const emptyData: SystemData = {
       batches: [],
       records: [],
